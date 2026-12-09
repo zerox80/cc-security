@@ -1,6 +1,6 @@
 export const meta = {
   name: 'repo-security-audit',
-  description: 'Security-Audit des ganzen Repos: Karte, 15 Reviewer (max. 5 parallel), 3 Validatoren pro P0/P1-Fund',
+  description: 'Security-Audit des ganzen Repos: Karte, 15 Reviewer (max. 1 parallel), 3 Validatoren pro P0/P1-Fund',
   whenToUse: 'Wird vom Skill repo-security-audit gestartet, mit args { root, reviewers, maxParallel, validators, focus }.',
   phases: [
     { title: 'Map', detail: 'ganzes Repo anschauen und in Review-Auftraege aufteilen' },
@@ -20,7 +20,7 @@ const posInt = (v, d) => { const n = Number(v); return Number.isInteger(n) && n 
 
 const ROOT = typeof cfg.root === 'string' && cfg.root.trim() ? cfg.root.trim() : '.'
 const REVIEWERS = posInt(cfg.reviewers, 15)
-const MAX_PARALLEL = posInt(cfg.maxParallel, 5)
+const MAX_PARALLEL = posInt(cfg.maxParallel, 1)
 const VALIDATORS = posInt(cfg.validators, 3)
 const MAX_FINDINGS_PER_REVIEWER = posInt(cfg.maxFindingsPerReviewer, 8)
 const FOCUS = typeof cfg.focus === 'string' ? cfg.focus.trim() : ''
@@ -31,6 +31,8 @@ function createLimiter(max) {
   let active = 0
   const queue = []
   const pump = () => {
+    // Gruppen-Modus: eine neue Gruppe startet erst, wenn alle Agents der vorherigen fertig sind
+    if (active > 0) return
     while (active < max && queue.length) {
       const job = queue.shift()
       active++
@@ -48,6 +50,9 @@ const run = (prompt, opts) => limit(() => { agentsStarted++; return agent(prompt
 
 // ---------- Gemeinsame Textbausteine ----------
 const READ_ONLY = 'Work read-only: do not edit, create or delete files, do not install packages, do not run the application or its tests, and make no network requests. Reading files, searching (grep/glob) and read-only git commands (log, blame, show) are fine.'
+// Der Skill legt Berichte und Rohdaten frueherer Laeufe unter .claude/security-audit/ ab.
+// Die Agents sollen unabhaengig pruefen und nicht aus alten Berichten abschreiben.
+const OLD_OUTPUT = 'Ignore everything under .claude/security-audit/ - that is the stored output of earlier audit runs, not part of the code base. Do not read it and do not take findings or verdicts from it; everything you report must come from the code itself.'
 const NO_SECRETS = 'Never copy secret values (keys, passwords, tokens, connection strings) into your output: show at most the first 4 characters followed by "...".'
 const SEVERITY = `P0 - Critical. Exploitable by an unauthenticated or low-privileged remote attacker without unusual preconditions, leading to: remote code execution; authentication bypass; account takeover; reading or modifying other users'/tenants' data at scale; SQL/NoSQL/command injection with data or system access; live production secrets (keys, passwords, tokens) committed in the repository. Must be fixed immediately.
 P1 - High. A real, exploitable vulnerability with significant impact but some precondition (an authenticated account, a realistic configuration, user interaction): privilege escalation; IDOR on sensitive data; stored XSS; SSRF reaching internal services or cloud metadata; path traversal reading/writing arbitrary files; unsafe deserialization; missing authorization on admin or sensitive endpoints; broken crypto protecting passwords or tokens (unsalted MD5/SHA1 password hashes, hardcoded JWT secret, alg=none accepted); CI/CD injection that leaks secrets or lets outsiders run code.
@@ -192,13 +197,14 @@ log(`Repo: ${ROOT} | ${REVIEWERS} Reviewer, max. ${MAX_PARALLEL} Agents gleichze
 
 const mapPrompt = `You are mapping a repository for a security audit. Repository root: ${ROOT}
 ${READ_ONLY}
+${OLD_OUTPUT}
 
 Look at the whole repository: directory tree, languages and frameworks, build and deploy files, every entry point where untrusted input arrives (HTTP routes/controllers, GraphQL/RPC handlers, CLI arguments, queue/message consumers, webhooks, file parsers, scheduled jobs), authentication and authorization code, the data access layer, crypto and secret handling, CI/CD and infrastructure files.
 
 Then split the security code review into exactly ${REVIEWERS} assignments for ${REVIEWERS} independent reviewers. Together the assignments must cover every security-relevant part of the repository. Combine both kinds:
 - area assignments: one service, module, package or layer each, sized so that one reviewer can read it thoroughly;
 - cross-cutting lens assignments for concerns that span areas, e.g. authorization across all routes, secrets and crypto across the repo, CI/CD and infrastructure.
-Give large or high-risk areas (internet-facing handlers, auth, file handling, anything parsing untrusted data) more than one assignment instead of one huge one. Skip vendored dependencies, generated code, build output, lock files and binary assets, and list them under excluded. If the repository is small, use different lenses over the same code - every assignment must still have a distinct focus.
+Give large or high-risk areas (internet-facing handlers, auth, file handling, anything parsing untrusted data) more than one assignment instead of one huge one. Skip vendored dependencies, generated code, build output, lock files, binary assets and .claude/security-audit/, and list them under excluded. If the repository is small, use different lenses over the same code - every assignment must still have a distinct focus.
 ${FOCUS ? `\nThe user asked for special attention to: ${FOCUS}\n` : ''}
 Return the overview and exactly ${REVIEWERS} assignments.`
 
@@ -228,6 +234,7 @@ phase('Review')
 
 const reviewPrompt = (a, i) => `You are reviewer ${i + 1} of ${REVIEWERS} in a security audit of the repository at ${ROOT}.
 ${READ_ONLY}
+${OLD_OUTPUT}
 
 Repository overview from the mapping step:
 ${overview}
@@ -292,6 +299,7 @@ phase('Dedupe')
 
 const dedupePrompt = list => `You are removing duplicates from the candidate findings of a security audit of the repository at ${ROOT}. Several reviewers worked in parallel, so the same vulnerability may have been reported more than once: under different titles, at different lines, or at different points of the same data flow (e.g. once at the route handler and once at the database helper it calls).
 ${READ_ONLY}
+${OLD_OUTPUT}
 
 Candidates:
 ${list}
@@ -347,6 +355,7 @@ phase('Validate')
 
 const validatePrompt = (f, lens) => `You are validating ONE candidate finding from a security audit of the repository at ${ROOT}. Another agent reported it; your job is to try to prove it wrong.
 ${READ_ONLY}
+${OLD_OUTPUT}
 
 Candidate ${f.id}: ${f.title}
 Reported severity: ${f.severity}
